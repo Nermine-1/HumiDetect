@@ -1,40 +1,20 @@
-// =====================================================================
-//  HUMIDETECT - Détecteur santé du logement (Groupe 2)
-//  Arduino Uno R3
-//  Mode VISITE (avant de signer le bail) + mode CONTINU (au mur)
-//
-//  Matériel :
-//   - MLX90614 (infrarouge)        : température du MUR, sans contact  (I2C 0x5A)
-//   - Grove SHT31                  : température + humidité de l'AIR    (I2C 0x44)
-//   - Grove capacitif (anti-corr.) : mur déjà humide en surface         (A2)
-//   - DS18B20 One Wire             : sonde EXTERIEURE (température)     (D7)
-//   - Grove High Precision RTC     : date et heure (PCF85063TP)         (I2C 0x51)
-//   - Ecran LCD 16x2 (contraste : V0 relié au GND, plus de potentiomètre)
-//   - Bouton bleu Gravity DFR0029-B (D2) : mesurer / bilan / "je respire mal"
-//   - Bouton 6 pattes à accrochage (D8) : mode visite ou continu
-//   - Bouton 4 pattes (A0) : appui court = page suivante, appui long = profil sensible
-//   - 3 LED : verte (D13), jaune (D10), rouge (D6)
-//   - Alimentation : USB (batterie externe VARTA en visite, chargeur en continu)
-//
-//  Câblage avec le GROVE BASE SHIELD (interrupteur sur 5V) :
-//   - SHT31 et horloge RTC -> ports I2C du shield
-//   - capteur capacitif     -> port A2      sonde extérieure -> port D7
-//   - infrarouge (Gravity), écran, LED et boutons -> breadboard + broches bleues du shield
-//   - ports à laisser VIDES : A0, A1, A3, D2, D3, D4, D5, D6, D8, UART
-//  Les broches utilisées n'ont pas changé : le code est le même qu'avant le shield.
-//
-//  Journal : mémoire EEPROM de l'Arduino (pas de carte SD).
-//  Commandes dans le moniteur série (9600 bauds, "Nouvelle ligne") :
-//    H2026-11-13 15:30:00  -> régler l'horloge
-//    J                     -> afficher le journal
-//    E                     -> effacer le journal
-// =====================================================================
 #include <Wire.h>
 #include <EEPROM.h>
 #include <Adafruit_MLX90614.h>
 #include <Adafruit_SHT31.h>
 #include <OneWire.h>
 #include <DallasTemperature.h>
+
+// ---------------------------------------------------------------------
+//  TYPES (à laisser en haut du fichier : l'IDE Arduino en a besoin tôt)
+// ---------------------------------------------------------------------
+struct Date { byte an, mois, jour, h, m, s; };
+struct Evt { byte an, mois, jour, h, m, type, hrSurf; int8_t tMur; };
+struct Bouton {
+  byte pin; bool actifHaut;
+  bool stable, dernier, longFait;
+  unsigned long tChange, tAppui;
+};
 
 // ---------------------------------------------------------------------
 //  REGLAGES A ADAPTER APRES LES TESTS
@@ -45,7 +25,7 @@ const bool BOUTONS_6P_ACCROCHAGE = true;  // true si le bouton 6 pattes reste en
 const int CAP_SEC = 724;         // valeur du capacitif sur un mur SEC      (Test 7)
 const int CAP_HUMIDE = 615;      // valeur du capacitif sur une éponge humide (Test 7)
 const byte SEUIL_CAP = 40;       // au-dessus de 40 % : mur humide -> verdict + 1 cran
-const bool DEMO = false;         // true = temps accélérés pour la démonstration
+const bool DEMO = true;         // true = temps accélérés pour la démonstration
 
 // ---------------------------------------------------------------------
 //  BROCHES
@@ -56,7 +36,6 @@ const byte PIN_LED_O = 10;       // LED jaune = attention (si 3 LED)
 const byte PIN_LED_V = 13;       // LED verte  (si 3 LED)
 const byte PIN_SONDE = 7;        // DS18B20 extérieur
 const byte PIN_MODE = 8;         // bouton 6 pattes : enfoncé = VISITE
-const byte PIN_BOUTON4 = A0;     // bouton 4 pattes : court = page suivante, long = profil sensible
 const byte PIN_CAP = A2;         // capteur capacitif
 
 #if ECRAN_I2C
@@ -170,7 +149,6 @@ const __FlashStringHelper* nomConseil() {
 // =====================================================================
 const byte RTC_ADR = 0x51;
 bool rtcOk = false;
-struct Date { byte an, mois, jour, h, m, s; };
 
 byte bcdVersNb(byte v) { return (v >> 4) * 10 + (v & 0x0F); }
 byte nbVersBcd(byte v) { return ((v / 10) << 4) | (v % 10); }
@@ -214,7 +192,6 @@ void p2(Print &p, byte v) { if (v < 10) p.print('0'); p.print(v); }
 const byte T_SYMPTOME = 1, T_ORANGE = 2, T_ROUGE = 3;
 const int J_DEBUT = 4;
 const byte J_MAX = 127;
-struct Evt { byte an, mois, jour, h, m, type, hrSurf; int8_t tMur; };
 
 void journalEffacer() {
   EEPROM.update(0, 0); EEPROM.update(1, 0); EEPROM.update(2, 0);
@@ -278,13 +255,7 @@ void lireCommande() {
 // =====================================================================
 //  BOUTONS (anti-rebond, appui court = 1, appui long 2 s = 2)
 // =====================================================================
-struct Bouton {
-  byte pin; bool actifHaut;
-  bool stable, dernier, longFait;
-  unsigned long tChange, tAppui;
-};
 Bouton bBleu = {PIN_BLEU, true, false, false, false, 0, 0};
-Bouton b4    = {PIN_BOUTON4, false, false, false, false, 0, 0};
 Bouton bMode = {PIN_MODE, false, false, false, false, 0, 0};
 
 byte lireBouton(Bouton &b) {
@@ -298,6 +269,26 @@ byte lireBouton(Bouton &b) {
   }
   if (b.stable && !b.longFait && millis() - b.tAppui >= 2000) { b.longFait = true; ev = 2; }
   return ev;
+}
+
+// Bouton bleu : on compte les clics, puis on attend 0,4 s pour voir s'il y en a un autre
+//   renvoie 1 = un clic, 2 = appui long, 3 = deux clics, 4 = trois clics
+const unsigned long DELAI_CLIC = 400;
+byte nbClics = 0;
+unsigned long tClic = 0;
+
+byte lireBleu() {
+  byte e = lireBouton(bBleu);
+  if (e == 2) { nbClics = 0; return 2; }              // appui long
+  if (e == 1) { nbClics++; tClic = millis(); }        // un clic de plus
+  if (nbClics > 0 && !bBleu.stable && millis() - tClic > DELAI_CLIC) {
+    byte n = nbClics;
+    nbClics = 0;
+    if (n == 1) return 1;
+    if (n == 2) return 3;
+    return 4;
+  }
+  return 0;
 }
 
 void messageProfil();   // définie plus bas (section ECRAN)
@@ -532,7 +523,7 @@ void finMesure() {
 void nouvelleVisite() {
   zone = 1; zoneRes = 0; nOK = 0; nAtt = 0; nRis = 0;
 }
-void gererVisite(byte ev, byte ev4) {
+void gererVisite(byte ev, bool pageSuivante) {
   switch (etat) {
     case E_STAB: {                          // les capteurs s'adaptent à la pièce
       static unsigned long derniereSec = 0;
@@ -554,7 +545,7 @@ void gererVisite(byte ev, byte ev4) {
       if (mesureTick()) finMesure();
       break;
     case E_RESULTAT:
-      if (ev4 == 1) { page = (page + 1) % 2; afficherResultat(); }
+      if (pageSuivante) { page = (page + 1) % 2; afficherResultat(); }
       if (ev == 1) { ledEtat = 4; etat = E_PRET; afficherPret(); }
       else if (ev == 2) { ledEtat = 4; etat = E_BILAN; afficherBilan(); }
       break;
@@ -575,7 +566,7 @@ void gererVisite(byte ev, byte ev4) {
 // =====================================================================
 //  MODE CONTINU
 // =====================================================================
-void gererContinu(byte ev, byte ev4) {
+void gererContinu(byte ev, bool pageSuivante) {
   unsigned long now = millis();
   if (etat == E_MESURE) {
     if (mesureTick()) finMesure();
@@ -585,9 +576,9 @@ void gererContinu(byte ev, byte ev4) {
     etat = E_MESURE;
     demarrerMesure();
   }
-  if (ev == 1 || ev4 == 1) {               // appui court : rallumer / page suivante
+  if (ev == 1 || pageSuivante) {               // appui court : rallumer / page suivante
     if (!ecranAllume) ecranOn();
-    else if (ev4 == 1) { page = (page + 1) % 4; tVeille = now; }
+    else if (pageSuivante) { page = (page + 1) % 4; tVeille = now; }
     else tVeille = now;
     afficherContinu();
   } else if (ev == 2) {                     // appui long : "je respire mal"
@@ -628,7 +619,6 @@ void setup() {
   Serial.setTimeout(50);
   pinMode(PIN_BLEU, INPUT);
   pinMode(PIN_MODE, INPUT_PULLUP);
-  pinMode(PIN_BOUTON4, INPUT_PULLUP);
   pinMode(PIN_LED_R, OUTPUT);
   if (NB_LED == 3) { pinMode(PIN_LED_O, OUTPUT); pinMode(PIN_LED_V, OUTPUT); }
 
@@ -663,10 +653,10 @@ void setup() {
 
 void loop() {
   lireCommande();
-  byte ev = lireBouton(bBleu);
-  byte ev4 = lireBouton(b4);
+  byte ev = lireBleu();
+  bool pageSuivante = (ev == 3);                      // deux clics
   lireMode();
-  if (ev4 == 2) { sensible = !sensible; messageProfil(); ev4 = 0; }   // appui long : profil sensible
+  if (ev == 4) { sensible = !sensible; messageProfil(); }   // trois clics : profil sensible
   if (visite != visitePrec) { visitePrec = visite; changerMode(); }
   if (visite) {
     if (finMessage != 0 && millis() > finMessage) {   // fin du message "Profil"
@@ -675,9 +665,9 @@ void loop() {
       else if (etat == E_RESULTAT) afficherResultat();
       else if (etat == E_BILAN) afficherBilan();
     }
-    gererVisite(ev, ev4);
+    gererVisite(ev, pageSuivante);
   } else {
-    gererContinu(ev, ev4);
+    gererContinu(ev, pageSuivante);
   }
   ledMaj();
 }
